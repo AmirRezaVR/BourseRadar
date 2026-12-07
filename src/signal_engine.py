@@ -71,11 +71,11 @@ class SignalThresholds:
 
 
 VERDICT_LABELS = {
-    "STRONG_BUY": {"en": "Strong Buy", "fa": "خرید قوی"},
-    "BUY": {"en": "Buy", "fa": "خرید"},
-    "NEUTRAL": {"en": "Neutral / Hold", "fa": "خنثی / نگهداری"},
-    "SELL": {"en": "Sell", "fa": "فروش / اجتناب از خرید"},
-    "STRONG_SELL": {"en": "Strong Sell", "fa": "فروش قوی / اجتناب جدی از خرید"},
+    "STRONG_BUY": {"fa": "خرید قوی"},
+    "BUY": {"fa": "خرید"},
+    "NEUTRAL": {"fa": "خنثی / نگهداری"},
+    "SELL": {"fa": "فروش / اجتناب از خرید"},
+    "STRONG_SELL": {"fa": "فروش قوی / اجتناب جدی از خرید"},
 }
 MIN_HISTORY_DAYS = 120
 MIN_RISK_REWARD = 1.0
@@ -103,7 +103,6 @@ class FactorResult:
 class Recommendation:
     symbol: str
     verdict: str
-    verdict_en: str
     verdict_fa: str
     signal_strength: float
 
@@ -528,7 +527,9 @@ class SignalEngine:
                     continue
         return max(times) if times else MARKET_CLOSE_TIME
 
-    def _compute_entry_stop_target(self, latest: pd.Series) -> dict:
+    def _compute_entry_stop_target(
+        self, latest: pd.Series, *, for_buy_setup: bool = True
+    ) -> dict:
         """Long-side entry zone, stop loss, target and risk/reward for one day."""
         close, ema20 = latest.get("close_price"), latest.get("EMA_20")
         atr = latest.get("ATR_14")
@@ -572,10 +573,16 @@ class SignalEngine:
                 risk = None
 
         resistance = latest.get("RECENT_HIGH_20")
-        if pd.notna(resistance) and resistance > anchor:
+        if pd.notna(atr) and atr > 0:
+            atr_target = anchor + 2 * atr
+            if for_buy_setup and pd.notna(resistance) and resistance > anchor:
+                target = max(resistance, atr_target)
+            elif pd.notna(resistance) and resistance > anchor:
+                target = resistance
+            else:
+                target = atr_target
+        elif pd.notna(resistance) and resistance > anchor:
             target = resistance
-        elif pd.notna(atr) and atr > 0:
-            target = anchor + 2 * atr
         else:
             target = anchor * 1.04
         target = round(target)
@@ -613,11 +620,6 @@ class SignalEngine:
         scoring_df = df.iloc[:-1] if partial_session else df
         if len(scoring_df) < MIN_HISTORY_DAYS:
             raise InsufficientHistoryError(len(scoring_df), MIN_HISTORY_DAYS)
-        if len(df) < MIN_HISTORY_DAYS and not partial_session:
-            raise ValueError(
-                f"Not enough price history (need {MIN_HISTORY_DAYS}+ trading days) / "
-                f"داده تاریخی کافی نیست (حداقل {MIN_HISTORY_DAYS} روز لازم است)"
-            )
         latest = scoring_df.iloc[-1]
         name = symbol or "This stock"
 
@@ -676,7 +678,9 @@ class SignalEngine:
         # Long-side levels: entry zone, stop below and target above.
         # For a sell verdict the entry is hidden below and the stop and target are
         # used as exit levels by a holder.
-        levels = self._compute_entry_stop_target(level_inputs)
+        levels = self._compute_entry_stop_target(
+            level_inputs, for_buy_setup=verdict in {"BUY", "STRONG_BUY"}
+        )
         if verdict in {"BUY", "STRONG_BUY"} and levels["target"] is not None:
             if levels["target"] <= current_price:
                 levels["target"] = None
@@ -708,6 +712,10 @@ class SignalEngine:
                 "risk_reward_ratio": None,
             }
             setup_valid = False
+        if verdict in {"BUY", "STRONG_BUY"} and not setup_valid:
+            verdict = "NEUTRAL"
+        if verdict == "NEUTRAL":
+            signal_strength = min(signal_strength, 25.0)
         if (
             not setup_valid
             or (
@@ -721,7 +729,6 @@ class SignalEngine:
         return Recommendation(
             symbol=name,
             verdict=verdict,
-            verdict_en=label["en"],
             verdict_fa=label["fa"],
             signal_strength=signal_strength,
             current_price=round(current_price),

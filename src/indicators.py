@@ -43,7 +43,7 @@ class TechnicalIndicators:
         gain = TechnicalIndicators._wilder_average(delta.clip(lower=0), period)
         loss = TechnicalIndicators._wilder_average(-delta.clip(upper=0), period)
 
-        rs = gain / loss
+        rs = gain / loss.where(loss > 0)
         df[f"RSI_{period}"] = 100 - (100 / (1 + rs))
         return df
 
@@ -199,10 +199,10 @@ class TechnicalIndicators:
         plus_avg = TechnicalIndicators._wilder_average(plus_dm, period)
         minus_avg = TechnicalIndicators._wilder_average(minus_dm, period)
 
-        plus_di = 100 * plus_avg / atr
-        minus_di = 100 * minus_avg / atr
+        plus_di = (100 * plus_avg / atr).where(atr > 0)
+        minus_di = (100 * minus_avg / atr).where(atr > 0)
         di_sum = plus_di + minus_di
-        dx = (100 * (plus_di - minus_di).abs() / di_sum).where(di_sum > 0, 0.0)
+        dx = (100 * (plus_di - minus_di).abs() / di_sum).where(di_sum > 0)
 
         df[f"PLUS_DI_{period}"] = plus_di
         df[f"MINUS_DI_{period}"] = minus_di
@@ -349,7 +349,6 @@ class TechnicalIndicators:
         df = cls.add_atr(df, period=14)
         df = cls.add_recent_levels(df, window=20)
         df = cls.add_breakout_signals(df, window=20)
-        df = cls.add_divergence(df, "RSI_14", "RSI")
         df = cls.add_divergence(df, "MACD", "MACD")
         df = cls.add_adx(df, period=14)
         df = cls.add_bollinger(df, period=20)

@@ -3,7 +3,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -15,6 +15,11 @@ LOGGER = logging.getLogger(__name__)
 REQUEST_INTERVAL_SECONDS = 0.25
 MAX_RETRIES = 3
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+
+
+MARKET_START_TIME_RAW = "090000"
+MARKET_END_TIME_RAW = "123000"
+QUOTE_LATENCY_ALLOWANCE_SEC = 60
 
 
 @dataclass(frozen=True)
@@ -138,12 +143,29 @@ class TSETMCFetcher:
             if isinstance(flow, bool):
                 return None
             if isinstance(flow, int):
-                return flow if flow in (1, 2) else None
-            if isinstance(flow, float):
-                return int(flow) if flow in (1.0, 2.0) else None
-            if isinstance(flow, str):
+                numeric_flow = flow
+            elif isinstance(flow, float):
+                numeric_flow = int(flow) if flow.is_integer() else None
+            elif isinstance(flow, str):
                 stripped_flow = flow.strip()
-                return int(stripped_flow) if stripped_flow in ("1", "2") else None
+                numeric_flow = (
+                    int(stripped_flow)
+                    if stripped_flow in ("1", "2", "7")
+                    else None
+                )
+            else:
+                return None
+
+            if numeric_flow in (1, 2):
+                return numeric_flow
+            if (
+                numeric_flow == 7
+                and normalize_symbol(
+                    str(row.get("cgrValCotTitle", "")).strip()
+                )
+                == "صندوق های کالایی"
+            ):
+                return numeric_flow
             return None
 
         accepted_matches = [
@@ -155,8 +177,10 @@ class TSETMCFetcher:
             raise SymbolNotFoundError(f"No exact ticker match for '{symbol}'")
 
         selected_row = next(
-            (row for row, flow in accepted_matches if flow == 1),
-            accepted_matches[0][0],
+            row
+            for preferred_flow in (1, 2, 7)
+            for row, flow in accepted_matches
+            if flow == preferred_flow
         )
         inscode = selected_row.get("insCode")
         if not inscode:
@@ -175,10 +199,6 @@ class TSETMCFetcher:
         df_cleaned = df_cleaned.loc[valid_dates].copy()
         df_cleaned["date"] = df_cleaned["date"].astype(str)
 
-        # Missing times remain blank as before; malformed nonempty times cannot win
-        # duplicate selection over a valid exchange update.
-        df_cleaned = df_cleaned.loc[df_cleaned["last_update_time"].notna()].copy()
-
         price_columns = [
             "open_price",
             "high_price",
@@ -189,9 +209,9 @@ class TSETMCFetcher:
         finite_prices = np.isfinite(df_cleaned[price_columns]).all(axis=1)
         df_cleaned = df_cleaned.loc[finite_prices].copy()
 
-        # Sort by date and time first, so "keep last" really keeps the latest row.
+        # Missing times sort before valid times, so a valid exchange update wins.
         df_cleaned = df_cleaned.sort_values(
-            ["date", "last_update_time"]
+            ["date", "last_update_time"], kind="mergesort", na_position="first"
         ).drop_duplicates(subset="date", keep="last")
 
         # A zero or missing low/high makes the true range (and therefore ATR and the
@@ -439,22 +459,33 @@ class TSETMCFetcher:
                         except ValueError:
                             parsed_time = None
 
+                        trade_datetime = (
+                            datetime.combine(
+                                trade_date, parsed_time.time(), tzinfo=TEHRAN_TZ
+                            )
+                            if trade_date is not None and parsed_time is not None
+                            else None
+                        )
+                        analysis_datetime = datetime.now(TEHRAN_TZ)
                         if (
                             math.isfinite(price)
                             and price > 0
                             and trade_date is not None
-                            and trade_date <= datetime.now(TEHRAN_TZ).date()
+                            and trade_date <= analysis_datetime.date()
                             and parsed_time is not None
-                            and datetime.strptime("090000", "%H%M%S").time()
+                            and datetime.strptime(MARKET_START_TIME_RAW, "%H%M%S").time()
                             <= parsed_time.time()
-                            <= datetime.strptime("123000", "%H%M%S").time()
+                            <= datetime.strptime(MARKET_END_TIME_RAW, "%H%M%S").time()
+                            and trade_datetime
+                            <= analysis_datetime + timedelta(seconds=QUOTE_LATENCY_ALLOWANCE_SEC)
                         ):
                             quote = LiveQuote(
                                 price=price,
                                 trade_date=trade_date,
                                 trade_time=parsed_time.strftime("%H:%M:%S"),
                             )
-            except (requests.RequestException, ValueError, TypeError, OverflowError):
+            except (requests.RequestException, ValueError, TypeError, OverflowError) as error:
+                LOGGER.warning("Live quote fetch or parse failed: %s", error)
                 quote = None
 
             with self._live_quote_cache_lock:

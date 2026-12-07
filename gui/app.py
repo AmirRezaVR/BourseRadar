@@ -14,13 +14,16 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from src.analysis_service import analyze_symbol_core, parse_symbols
-from src.signal_engine import SignalEngine
+from src.signal_engine import MIN_HISTORY_DAYS, SignalEngine
 from src.tsetmc_fetcher import TSETMCFetcher
+from gui.action_hint import build_action_hint
 from gui.settings import (
     DEFAULT_FONT,
     FONT_LABELS,
@@ -39,10 +42,10 @@ COLUMNS = [
     "حد ضرر",
     "هدف",
     "ریسک به پاداش",
-    "هشدار داده",
+    "راهنمای اقدام",
     "آخرین بروزرسانی بازار",
 ]
-WARNING_COLUMN = COLUMNS.index("هشدار داده")
+ACTION_HINT_COLUMN = COLUMNS.index("راهنمای اقدام")
 
 ERROR_TEXT = {
     "no_data": "داده‌ای دریافت نشد",
@@ -87,7 +90,10 @@ def _failed_row(symbol: str, text: str, detail: str = "") -> ResultRow:
 def build_row(symbol: str, result) -> ResultRow:
     if not result.success:
         if result.error == "insufficient_history":
-            text = f"{ERROR_TEXT[result.error]} ({to_fa(result.error_detail)} روز)"
+            text = (
+                "تاریخچه\u200cی کافی برای تحلیل ندارد؛ "
+                f"حداقل {to_fa(str(MIN_HISTORY_DAYS))} جلسه لازم است."
+            )
             return _failed_row(symbol, text)
         text = ERROR_TEXT.get(result.error, "خطا")
         return _failed_row(symbol, text, result.error_detail or "")
@@ -104,7 +110,7 @@ def build_row(symbol: str, result) -> ResultRow:
     ratio_text = "—" if ratio is None else "۱ به " + to_fa(f"{ratio:.1f}")
 
     warnings = result.warnings_fa or []
-    tooltips = {WARNING_COLUMN: "\n".join(warnings)} if warnings else {}
+    tooltips = {1: "\n".join(warnings)} if warnings else {}
 
     cells = [
         symbol,
@@ -115,7 +121,7 @@ def build_row(symbol: str, result) -> ResultRow:
         fa_money(rec.stop_loss),
         fa_money(rec.target),
         ratio_text,
-        "؛ ".join(warnings),
+        build_action_hint(result),
         result.market_update_fa or "",
     ]
     return ResultRow(
@@ -195,6 +201,12 @@ class MainWindow(QWidget):
         self.font_box.setCurrentIndex(list(FONT_SIZES).index(current))
         self.font_box.currentIndexChanged.connect(self.change_font)
 
+        self.help_button = QToolButton()
+        self.help_button.setText("؟")
+        self.help_button.setToolTip("راهنما")
+        self.help_button.setFixedHeight(self.font_box.sizeHint().height())
+        self.help_button.clicked.connect(self.show_help)
+
         hint = QLabel(
             "نمادهای کوتاه را با فاصله جدا کنید. نام کامل شرکت پشتیبانی نمی‌شود."
         )
@@ -203,6 +215,7 @@ class MainWindow(QWidget):
         options_row = QHBoxLayout()
         options_row.addWidget(QLabel("اندازه فونت:"))
         options_row.addWidget(self.font_box)
+        options_row.addWidget(self.help_button)
         options_row.addStretch(1)
         options_row.addWidget(hint)
 
@@ -214,7 +227,7 @@ class MainWindow(QWidget):
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(WARNING_COLUMN, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(ACTION_HINT_COLUMN, QHeaderView.ResizeMode.Stretch)
 
         self.status = QLabel("")
         self.status.setObjectName("status")

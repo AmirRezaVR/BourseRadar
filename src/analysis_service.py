@@ -109,20 +109,25 @@ def _adjacent_jump_mask(df: pd.DataFrame) -> pd.Series:
     return returns.abs().gt(JUMP_THRESHOLD) & calendar_gaps.gt(0) & calendar_gaps.le(4)
 
 
-def _start_after_last_jump(df: pd.DataFrame) -> pd.DataFrame:
+def _start_after_last_jump(
+    df: pd.DataFrame, jump_mask: pd.Series | None = None
+) -> pd.DataFrame:
     """Keep history from the latest adjacent-session price discontinuity."""
-    jumps = _adjacent_jump_mask(df)
+    jumps = _adjacent_jump_mask(df) if jump_mask is None else jump_mask
     if not jumps.any():
         return df
     first_index = jumps[jumps].index[-1]
     return df.loc[first_index:].reset_index(drop=True)
 
 
-def _data_warnings(df: pd.DataFrame) -> tuple:
+def _data_warnings(
+    df: pd.DataFrame, jump_mask: pd.Series | None = None
+) -> tuple:
     warnings_en = []
     warnings_fa = []
 
-    if _adjacent_jump_mask(df).any():
+    jumps = _adjacent_jump_mask(df) if jump_mask is None else jump_mask
+    if jumps.any():
         warnings_en.append(
             "Large price discontinuity detected; corporate-action adjustment "
             "status is unverified."
@@ -218,15 +223,44 @@ def analyze_symbol_core(
                         and not isinstance(candidate.trade_date, datetime)
                         and candidate.trade_date == analysis_datetime.date()
                         and candidate_time == candidate.trade_time
+                        and candidate_time <= analysis_datetime.strftime("%H:%M:%S")
                     ):
                         live_quote = candidate
                 except (TypeError, ValueError, OverflowError):
                     live_quote = None
-        except (SymbolNotFoundError, TSETMCAPIError):
+        except (SymbolNotFoundError, TSETMCAPIError) as error:
+            LOGGER.warning("Symbol lookup or live quote retrieval failed for %s: %s", symbol, error)
             live_quote = None
 
     chosen_price = history_last.get("last_price")
     live_is_newer_or_equal = False
+    if live_quote is not None:
+        completed_history = df
+        if engine._is_partial_session(
+            history_last,
+            analysis_datetime.replace(tzinfo=None),
+            engine._session_close_time(df.iloc[:-1]),
+        ):
+            completed_history = df.iloc[:-1]
+
+        if not completed_history.empty:
+            last_completed_close = pd.to_numeric(
+                pd.Series([completed_history.iloc[-1].get("close_price")]),
+                errors="coerce",
+            ).iloc[0]
+            if (
+                pd.isna(last_completed_close)
+                or not math.isfinite(float(last_completed_close))
+                or last_completed_close <= 0
+            ):
+                live_quote = None
+            else:
+                ratio = float(live_quote.price) / float(last_completed_close)
+                if ratio < 0.88 or ratio > 1.12:
+                    live_quote = None
+        else:
+            live_quote = None
+
     if live_quote is not None:
         try:
             history_date = datetime.strptime(latest_date, "%Y%m%d").date()
@@ -250,9 +284,12 @@ def analyze_symbol_core(
         latest_time = live_quote.trade_time
         chosen_price = live_quote.price
 
-    # Warnings use the full history, so a jump is still reported after it is cut off.
-    warnings_en, warnings_fa = _data_warnings(df)
-    df_analyzed = TechnicalIndicators.apply_all(_start_after_last_jump(df))
+    jump_mask = _adjacent_jump_mask(df)
+    # Share one adjacent-jump decision between the cutoff and its warning.
+    warnings_en, warnings_fa = _data_warnings(df, jump_mask)
+    df_analyzed = TechnicalIndicators.apply_all(
+        _start_after_last_jump(df, jump_mask)
+    )
     if live_is_newer_or_equal:
         df_analyzed.attrs["market_update_date"] = latest_date
 
