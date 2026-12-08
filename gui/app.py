@@ -1,12 +1,14 @@
 import sys
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import QRect, Qt, QThread, Signal
+from PySide6.QtGui import QBrush, QColor, QFontMetrics
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QFrame,
+    QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -14,13 +16,16 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from src.analysis_service import analyze_symbol_core, parse_symbols
-from src.signal_engine import SignalEngine
+from src.signal_engine import MIN_HISTORY_DAYS, SignalEngine
 from src.tsetmc_fetcher import TSETMCFetcher
+from gui.action_hint import build_action_hint
 from gui.settings import (
     DEFAULT_FONT,
     FONT_LABELS,
@@ -29,6 +34,8 @@ from gui.settings import (
     save_settings,
 )
 from gui.theme import ERROR_COLOR, PENDING_COLOR, VERDICT_COLORS, build_stylesheet
+from gui.help_text import HELP_TEXT
+from gui.net_profit import NetProfitDialog
 
 COLUMNS = [
     "نماد",
@@ -39,10 +46,14 @@ COLUMNS = [
     "حد ضرر",
     "هدف",
     "ریسک به پاداش",
-    "هشدار داده",
+    "راهنمای اقدام",
     "آخرین بروزرسانی بازار",
 ]
-WARNING_COLUMN = COLUMNS.index("هشدار داده")
+ACTION_HINT_COLUMN = COLUMNS.index("راهنمای اقدام")
+RESULT_COLUMN = COLUMNS.index("نتیجه")
+MARKET_COLUMN = COLUMNS.index("آخرین بروزرسانی بازار")
+RESULT_COLUMN_WIDTH = 190
+ACTION_HINT_COLUMN_WIDTH = 230
 
 ERROR_TEXT = {
     "no_data": "داده‌ای دریافت نشد",
@@ -87,7 +98,10 @@ def _failed_row(symbol: str, text: str, detail: str = "") -> ResultRow:
 def build_row(symbol: str, result) -> ResultRow:
     if not result.success:
         if result.error == "insufficient_history":
-            text = f"{ERROR_TEXT[result.error]} ({to_fa(result.error_detail)} روز)"
+            text = (
+                "تاریخچه\u200cی کافی برای تحلیل ندارد؛ "
+                f"حداقل {to_fa(str(MIN_HISTORY_DAYS))} جلسه لازم است."
+            )
             return _failed_row(symbol, text)
         text = ERROR_TEXT.get(result.error, "خطا")
         return _failed_row(symbol, text, result.error_detail or "")
@@ -104,7 +118,12 @@ def build_row(symbol: str, result) -> ResultRow:
     ratio_text = "—" if ratio is None else "۱ به " + to_fa(f"{ratio:.1f}")
 
     warnings = result.warnings_fa or []
-    tooltips = {WARNING_COLUMN: "\n".join(warnings)} if warnings else {}
+    tooltips = {}
+    if warnings:
+        tooltips[RESULT_COLUMN] = "\n".join(warnings)
+    live_note = getattr(result, "live_note_fa", None)
+    if live_note:
+        tooltips[MARKET_COLUMN] = live_note
 
     cells = [
         symbol,
@@ -115,7 +134,7 @@ def build_row(symbol: str, result) -> ResultRow:
         fa_money(rec.stop_loss),
         fa_money(rec.target),
         ratio_text,
-        "؛ ".join(warnings),
+        build_action_hint(result),
         result.market_update_fa or "",
     ]
     return ResultRow(
@@ -181,10 +200,22 @@ class MainWindow(QWidget):
         self.button = QPushButton("تحلیل")
         self.button.clicked.connect(self.start_analysis)
 
+        self.profit_button = QPushButton("سود/زیان واقعی")
+        self.profit_button.setToolTip("محاسبه سود یا زیان خالص معاملات واقعی")
+        self.profit_button.clicked.connect(self.show_net_profit)
+
         input_row = QHBoxLayout()
         input_row.setSpacing(10)
         input_row.addWidget(self.input, 1)
         input_row.addWidget(self.button)
+        input_row.addWidget(self.profit_button)
+
+        # همان قاب پنل بخش سود و زیان واقعی؛ ورودی و جدول داخل پنل قرار می‌گیرند
+        input_panel = QFrame()
+        input_panel.setObjectName("panel")
+        input_panel_layout = QVBoxLayout(input_panel)
+        input_panel_layout.setContentsMargins(12, 12, 12, 12)
+        input_panel_layout.addLayout(input_row)
 
         self.font_box = QComboBox()
         for key in FONT_SIZES:
@@ -195,6 +226,12 @@ class MainWindow(QWidget):
         self.font_box.setCurrentIndex(list(FONT_SIZES).index(current))
         self.font_box.currentIndexChanged.connect(self.change_font)
 
+        self.help_button = QToolButton()
+        self.help_button.setText("؟")
+        self.help_button.setToolTip("راهنما")
+        self.help_button.setFixedHeight(self.font_box.sizeHint().height())
+        self.help_button.clicked.connect(self.show_help)
+
         hint = QLabel(
             "نمادهای کوتاه را با فاصله جدا کنید. نام کامل شرکت پشتیبانی نمی‌شود."
         )
@@ -203,6 +240,7 @@ class MainWindow(QWidget):
         options_row = QHBoxLayout()
         options_row.addWidget(QLabel("اندازه فونت:"))
         options_row.addWidget(self.font_box)
+        options_row.addWidget(self.help_button)
         options_row.addStretch(1)
         options_row.addWidget(hint)
 
@@ -211,10 +249,17 @@ class MainWindow(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(True)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(WARNING_COLUMN, QHeaderView.ResizeMode.Stretch)
+        # راهنمای اقدام هم عرض ثابت دارد؛ اگر جدول از پنجره بزرگ‌تر شد، افقی اسکرول می‌خورد
+        header.setSectionResizeMode(ACTION_HINT_COLUMN, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(ACTION_HINT_COLUMN, ACTION_HINT_COLUMN_WIDTH)
+        # ستون نتیجه ثابت است و متن بلند در چند خط می‌شکند، تا ستون بیش از حد کشیده نشود
+        header.setSectionResizeMode(RESULT_COLUMN, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(RESULT_COLUMN, RESULT_COLUMN_WIDTH)
 
         self.status = QLabel("")
         self.status.setObjectName("status")
@@ -229,9 +274,14 @@ class MainWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 12)
         layout.setSpacing(10)
-        layout.addLayout(input_row)
+        layout.addWidget(input_panel)
         layout.addLayout(options_row)
-        layout.addWidget(self.table, 1)
+        table_panel = QFrame()
+        table_panel.setObjectName("panel")
+        table_panel_layout = QVBoxLayout(table_panel)
+        table_panel_layout.setContentsMargins(6, 6, 6, 6)
+        table_panel_layout.addWidget(self.table)
+        layout.addWidget(table_panel, 1)
         layout.addWidget(self.status)
         layout.addWidget(disclaimer)
 
@@ -240,6 +290,33 @@ class MainWindow(QWidget):
         self.settings["font_size"] = key
         save_settings(self.settings)
         apply_font(key)
+        for row in range(self.table.rowCount()):
+            self._fit_row(row)
+
+    def show_net_profit(self):
+        NetProfitDialog(self).exec()
+
+    def show_help(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("راهنمای BourseRadar")
+        dialog.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        dialog.setModal(True)
+
+        layout = QVBoxLayout(dialog)
+        text = QTextEdit(dialog)
+        text.setObjectName("helpText")
+        text.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        text.setReadOnly(True)
+        text.setPlainText(HELP_TEXT)
+        layout.addWidget(text)
+
+        close_button = QPushButton("بستن", dialog)
+        close_button.setObjectName("helpCloseButton")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+
+        dialog.resize(720, 580)
+        dialog.exec()
 
     def start_analysis(self):
         if self.worker and self.worker.isRunning():
@@ -262,6 +339,24 @@ class MainWindow(QWidget):
         self.worker.finished_all.connect(self._on_done)
         self.worker.start()
 
+    def _fit_row(self, row: int) -> None:
+        """ارتفاع ردیف را به اندازه‌ی متن‌های شکسته‌شده‌ی همان ردیف می‌دهد."""
+        self.table.resizeRowToContents(row)
+        needed = 0
+        for col in range(self.table.columnCount()):
+            item = self.table.item(row, col)
+            if item is None or not item.text():
+                continue
+            width = max(self.table.columnWidth(col) - 40, 20)
+            rect = QFontMetrics(item.font()).boundingRect(
+                QRect(0, 0, width, 0),
+                int(Qt.TextFlag.TextWordWrap),
+                item.text(),
+            )
+            needed = max(needed, rect.height())
+        if needed:
+            self.table.setRowHeight(row, max(self.table.rowHeight(row), needed + 28))
+
     def _set_row(self, row: int, data: ResultRow):
         for col, text in enumerate(data.cells):
             item = QTableWidgetItem(text)
@@ -282,6 +377,7 @@ class MainWindow(QWidget):
                 item.setFont(font)
 
             self.table.setItem(row, col, item)
+        self._fit_row(row)
 
     def _on_progress(self, done: int, total: int):
         self.status.setText(
