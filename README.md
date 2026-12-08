@@ -1,6 +1,6 @@
 # BourseRadar
 
-BourseRadar analyzes stocks on the Tehran Stock Exchange using public market data from TSETMC. For each symbol it gives a verdict, a signal strength, and price levels. It is available as a desktop window and as a terminal program.
+BourseRadar analyzes stocks on the Tehran Stock Exchange using public market data from TSETMC. For each symbol it gives a verdict, a signal strength, and price levels. It is available as a desktop window.
 
 > **Disclaimer:** This tool is for information and education only. It is not investment advice and does not guarantee any result. All decisions and risks are yours.
 
@@ -16,14 +16,12 @@ For each symbol, the program downloads daily history and calculates a set of tec
 
 ```bash
 pip install -r requirements.txt
-python app_gui.py    # desktop version
-python main.py       # terminal version
+python app_gui.py
 ```
 
 ## Usage
 
 - **Desktop:** Type one or more symbols separated by spaces, then press Enter or click the analyze button. Each symbol appears as a row in the table.
-- **Terminal:** Choose a language, type one or more symbols separated by spaces, and type `exit` to quit.
 
 Use short symbol names as they appear on the exchange. Full company names are not supported.
 
