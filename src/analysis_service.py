@@ -87,9 +87,28 @@ class AnalysisResult:
     market_update_fa: Optional[str] = None
     warnings_en: Optional[list] = None
     warnings_fa: Optional[list] = None
+    live_note_fa: Optional[str] = None
 
 
 JUMP_THRESHOLD = 0.12
+
+
+def _quote_rejection_reason(candidate, analysis_datetime: datetime) -> str:
+    """علت پذیرفته‌نشدن یک قیمت زنده را به صورت کوتاه برمی‌گرداند (برای لاگ و راهنمای ردیف)."""
+    try:
+        price = float(candidate.price)
+    except (TypeError, ValueError, OverflowError):
+        return "invalid_price"
+    if not math.isfinite(price) or price <= 0:
+        return "invalid_price"
+    trade_date = candidate.trade_date
+    if not isinstance(trade_date, date) or isinstance(trade_date, datetime):
+        return "invalid_date"
+    if trade_date != analysis_datetime.date():
+        return f"quote_date={trade_date.strftime('%Y%m%d')}"
+    if str(candidate.trade_time) > analysis_datetime.strftime("%H:%M:%S"):
+        return "quote_time_in_future"
+    return "invalid_quote"
 
 
 def _adjacent_jump_mask(df: pd.DataFrame) -> pd.Series:
@@ -109,20 +128,25 @@ def _adjacent_jump_mask(df: pd.DataFrame) -> pd.Series:
     return returns.abs().gt(JUMP_THRESHOLD) & calendar_gaps.gt(0) & calendar_gaps.le(4)
 
 
-def _start_after_last_jump(df: pd.DataFrame) -> pd.DataFrame:
+def _start_after_last_jump(
+    df: pd.DataFrame, jump_mask: pd.Series | None = None
+) -> pd.DataFrame:
     """Keep history from the latest adjacent-session price discontinuity."""
-    jumps = _adjacent_jump_mask(df)
+    jumps = _adjacent_jump_mask(df) if jump_mask is None else jump_mask
     if not jumps.any():
         return df
     first_index = jumps[jumps].index[-1]
     return df.loc[first_index:].reset_index(drop=True)
 
 
-def _data_warnings(df: pd.DataFrame) -> tuple:
+def _data_warnings(
+    df: pd.DataFrame, jump_mask: pd.Series | None = None
+) -> tuple:
     warnings_en = []
     warnings_fa = []
 
-    if _adjacent_jump_mask(df).any():
+    jumps = _adjacent_jump_mask(df) if jump_mask is None else jump_mask
+    if jumps.any():
         warnings_en.append(
             "Large price discontinuity detected; corporate-action adjustment "
             "status is unverified."
@@ -200,6 +224,7 @@ def analyze_symbol_core(
     latest_time = history_last.get("last_update_time", "")
 
     live_quote = None
+    live_reason = "no_quote"
     get_live_quote = getattr(fetcher, "get_live_quote", None)
     if callable(get_live_quote):
         try:
@@ -218,15 +243,50 @@ def analyze_symbol_core(
                         and not isinstance(candidate.trade_date, datetime)
                         and candidate.trade_date == analysis_datetime.date()
                         and candidate_time == candidate.trade_time
+                        and candidate_time <= analysis_datetime.strftime("%H:%M:%S")
                     ):
                         live_quote = candidate
+                    else:
+                        live_reason = _quote_rejection_reason(candidate, analysis_datetime)
                 except (TypeError, ValueError, OverflowError):
                     live_quote = None
-        except (SymbolNotFoundError, TSETMCAPIError):
+                    live_reason = "invalid_quote"
+        except (SymbolNotFoundError, TSETMCAPIError) as error:
+            LOGGER.warning("Symbol lookup or live quote retrieval failed for %s: %s", symbol, error)
             live_quote = None
 
     chosen_price = history_last.get("last_price")
     live_is_newer_or_equal = False
+    if live_quote is not None:
+        completed_history = df
+        if engine._is_partial_session(
+            history_last,
+            analysis_datetime.replace(tzinfo=None),
+            engine._session_close_time(df.iloc[:-1]),
+        ):
+            completed_history = df.iloc[:-1]
+
+        if not completed_history.empty:
+            last_completed_close = pd.to_numeric(
+                pd.Series([completed_history.iloc[-1].get("close_price")]),
+                errors="coerce",
+            ).iloc[0]
+            if (
+                pd.isna(last_completed_close)
+                or not math.isfinite(float(last_completed_close))
+                or last_completed_close <= 0
+            ):
+                live_quote = None
+                live_reason = "no_history_close"
+            else:
+                ratio = float(live_quote.price) / float(last_completed_close)
+                if ratio < 0.88 or ratio > 1.12:
+                    live_quote = None
+                    live_reason = "price_gap"
+        else:
+            live_quote = None
+            live_reason = "no_history_close"
+
     if live_quote is not None:
         try:
             history_date = datetime.strptime(latest_date, "%Y%m%d").date()
@@ -244,20 +304,34 @@ def analyze_symbol_core(
             )
         except (TypeError, ValueError):
             live_is_newer_or_equal = False
+        if not live_is_newer_or_equal:
+            live_reason = "older_than_history"
 
     if live_is_newer_or_equal:
         latest_date = live_quote.trade_date.strftime("%Y%m%d")
         latest_time = live_quote.trade_time
         chosen_price = live_quote.price
 
-    # Warnings use the full history, so a jump is still reported after it is cut off.
-    warnings_en, warnings_fa = _data_warnings(df)
-    df_analyzed = TechnicalIndicators.apply_all(_start_after_last_jump(df))
+    jump_mask = _adjacent_jump_mask(df)
+    # Share one adjacent-jump decision between the cutoff and its warning.
+    warnings_en, warnings_fa = _data_warnings(df, jump_mask)
+    df_analyzed = TechnicalIndicators.apply_all(
+        _start_after_last_jump(df, jump_mask)
+    )
     if live_is_newer_or_equal:
         df_analyzed.attrs["market_update_date"] = latest_date
 
     market_update_en = format_market_timestamp(latest_date, latest_time, "en")
     market_update_fa = format_market_timestamp(latest_date, latest_time, "fa")
+    # اگر قیمت امروز پذیرفته نشده و آخرین داده مال امروز نیست، ردیف باید قدیمی بودن را نشان دهد
+    live_note_fa = None
+    if not live_is_newer_or_equal and latest_date != analysis_datetime.strftime("%Y%m%d"):
+        market_update_fa = f"{market_update_fa} (قدیمی)"
+        live_note_fa = (
+            "داده‌ی زنده‌ی امروز برای این نماد پذیرفته نشد، پس آخرین معامله‌ی ثبت‌شده نمایش داده می‌شود. "
+            f"علت فنی: {live_reason}"
+        )
+        LOGGER.info("Live quote not used for %s: %s", symbol, live_reason)
 
     if len(df_analyzed) < MIN_HISTORY_DAYS:
         return AnalysisResult(
@@ -268,6 +342,7 @@ def analyze_symbol_core(
             df=df_analyzed,
             market_update_en=market_update_en,
             market_update_fa=market_update_fa,
+            live_note_fa=live_note_fa,
             warnings_en=warnings_en,
             warnings_fa=warnings_fa,
         )
@@ -289,6 +364,7 @@ def analyze_symbol_core(
             df=df_analyzed,
             market_update_en=market_update_en,
             market_update_fa=market_update_fa,
+            live_note_fa=live_note_fa,
             warnings_en=warnings_en,
             warnings_fa=warnings_fa,
         )
@@ -301,6 +377,7 @@ def analyze_symbol_core(
             df=df_analyzed,
             market_update_en=market_update_en,
             market_update_fa=market_update_fa,
+            live_note_fa=live_note_fa,
             warnings_en=warnings_en,
             warnings_fa=warnings_fa,
         )
@@ -312,6 +389,7 @@ def analyze_symbol_core(
         recommendation=rec,
         market_update_en=market_update_en,
         market_update_fa=market_update_fa,
+        live_note_fa=live_note_fa,
         warnings_en=warnings_en,
         warnings_fa=warnings_fa,
     )
