@@ -35,7 +35,6 @@ from gui.settings import (
 )
 from gui.theme import ERROR_COLOR, PENDING_COLOR, VERDICT_COLORS, build_stylesheet
 from gui.help_text import HELP_TEXT
-from gui.net_profit import NetProfitDialog
 
 COLUMNS = [
     "نماد",
@@ -53,6 +52,7 @@ ACTION_HINT_COLUMN = COLUMNS.index("راهنمای اقدام")
 RESULT_COLUMN = COLUMNS.index("نتیجه")
 MARKET_COLUMN = COLUMNS.index("آخرین بروزرسانی بازار")
 RESULT_COLUMN_WIDTH = 190
+MARKET_COLUMN_WIDTH = 270
 ACTION_HINT_COLUMN_WIDTH = 230
 
 ERROR_TEXT = {
@@ -200,17 +200,12 @@ class MainWindow(QWidget):
         self.button = QPushButton("تحلیل")
         self.button.clicked.connect(self.start_analysis)
 
-        self.profit_button = QPushButton("سود/زیان واقعی")
-        self.profit_button.setToolTip("محاسبه سود یا زیان خالص معاملات واقعی")
-        self.profit_button.clicked.connect(self.show_net_profit)
-
         input_row = QHBoxLayout()
         input_row.setSpacing(10)
         input_row.addWidget(self.input, 1)
         input_row.addWidget(self.button)
-        input_row.addWidget(self.profit_button)
 
-        # همان قاب پنل بخش سود و زیان واقعی؛ ورودی و جدول داخل پنل قرار می‌گیرند
+        # قاب پنل برای نوار ورودی و جدول
         input_panel = QFrame()
         input_panel.setObjectName("panel")
         input_panel_layout = QVBoxLayout(input_panel)
@@ -260,6 +255,9 @@ class MainWindow(QWidget):
         # ستون نتیجه ثابت است و متن بلند در چند خط می‌شکند، تا ستون بیش از حد کشیده نشود
         header.setSectionResizeMode(RESULT_COLUMN, QHeaderView.ResizeMode.Interactive)
         self.table.setColumnWidth(RESULT_COLUMN, RESULT_COLUMN_WIDTH)
+        # ستون زمان بروزرسانی برچسب کوتاه قدیمی بودن را کامل نشان می‌دهد
+        header.setSectionResizeMode(MARKET_COLUMN, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(MARKET_COLUMN, MARKET_COLUMN_WIDTH)
 
         self.status = QLabel("")
         self.status.setObjectName("status")
@@ -292,9 +290,6 @@ class MainWindow(QWidget):
         apply_font(key)
         for row in range(self.table.rowCount()):
             self._fit_row(row)
-
-    def show_net_profit(self):
-        NetProfitDialog(self).exec()
 
     def show_help(self):
         dialog = QDialog(self)
