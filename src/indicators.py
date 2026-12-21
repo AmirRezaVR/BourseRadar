@@ -6,15 +6,20 @@ import pandas as pd
 class TechnicalIndicators:
     @staticmethod
     def _wilder_average(values: pd.Series, period: int) -> pd.Series:
-        """Seed Wilder smoothing with the first period's simple average."""
+        """Seed Wilder smoothing with the first period's simple average.
+
+        A missing value leaves that bar empty but keeps the running average, so one gap
+        does not erase the whole smoothing history. Before the seed is complete, a gap
+        restarts the seed.
+        """
         result = pd.Series(float("nan"), index=values.index, dtype=float)
         seed_values = []
         average = None
 
         for position, value in enumerate(values):
             if pd.isna(value):
-                seed_values = []
-                average = None
+                if average is None:
+                    seed_values = []
                 continue
 
             if average is None:
@@ -44,7 +49,12 @@ class TechnicalIndicators:
         loss = TechnicalIndicators._wilder_average(-delta.clip(upper=0), period)
 
         rs = gain / loss.where(loss > 0)
-        df[f"RSI_{period}"] = 100 - (100 / (1 + rs))
+        rsi = 100 - (100 / (1 + rs))
+        # No down moves in the window: RSI is 100 when there were up moves, 50 when nothing moved.
+        # Before, this case gave NaN and the factor silently scored 0.
+        no_losses = (loss == 0) & gain.notna()
+        rsi = rsi.mask(no_losses & (gain > 0), 100.0).mask(no_losses & (gain == 0), 50.0)
+        df[f"RSI_{period}"] = rsi
         return df
 
     @staticmethod
