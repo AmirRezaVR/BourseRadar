@@ -41,18 +41,13 @@ VERDICT_COLORS = {
     "STRONG_SELL": "#ff4d4f",
 }
 
-# رنگ‌های سود و زیان در بخش سود و زیان واقعی (همان توکن‌ها)
-GREEN = TOKENS["SUCCESS"]
-RED = TOKENS["DANGER"]
-NEUTRAL = TOKENS["NEUTRAL"]
-
 STYLESHEET_TEMPLATE = """
 QWidget {
     background-color: __BG__;
     color: __TEXT__;
     font-size: __FONT__pt;
 }
-QFrame#panel, QFrame#card {
+QFrame#panel {
     background-color: __PANEL__;
     border: 1px solid __BORDER__;
     border-radius: __RADIUS__;
@@ -64,41 +59,11 @@ QFrame#panel QTableWidget {
 QLabel {
     background-color: transparent;
 }
-QLabel#title {
-    color: __TEXT_STRONG__;
-    font-size: __TITLE__pt;
-    font-weight: bold;
-}
-QLabel#sectionTitle {
-    color: __TEXT_STRONG__;
-    font-weight: bold;
-}
-QLabel#cardTitle {
-    color: __TEXT_MUTED__;
-}
-QLabel#cardValue {
-    color: __TEXT_STRONG__;
-    font-size: __VALUE__pt;
-    font-weight: bold;
-}
-QLabel#rateValue {
-    color: __ACCENT_TEXT__;
-    font-weight: bold;
-}
 QLabel#status {
     color: __TEXT_MUTED__;
 }
 QLabel#hint {
     color: __TEXT_HINT__;
-}
-QLabel#footer {
-    color: __TEXT_MUTED__;
-}
-QLabel#tip {
-    color: __TEXT_MUTED__;
-    background-color: __INPUT__;
-    border-radius: __RADIUS_SM__;
-    padding: 8px;
 }
 QLabel#disclaimer {
     color: __WARN__;
@@ -129,25 +94,6 @@ QPushButton:hover {
 QPushButton:disabled {
     background-color: #3a4450;
     color: #9aa4b2;
-}
-QPushButton#buy, QPushButton#sell {
-    background-color: __HEADER__;
-    color: __SECONDARY_TEXT__;
-}
-QPushButton#buy:checked {
-    background-color: __SUCCESS__;
-    color: __TEXT_STRONG__;
-}
-QPushButton#sell:checked {
-    background-color: __DANGER__;
-    color: __TEXT_STRONG__;
-}
-QPushButton#danger {
-    background-color: __DANGER_BG__;
-    color: __DANGER_TEXT__;
-}
-QPushButton#danger:hover {
-    background-color: __DANGER_HOVER__;
 }
 QComboBox {
     background-color: __INPUT__;
