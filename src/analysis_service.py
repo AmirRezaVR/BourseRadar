@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import logging
 import math
 from typing import Optional
@@ -11,6 +11,7 @@ from src.tsetmc_fetcher import (
     TSETMCAPIError,
     TSETMCFetcher,
     LiveQuote,
+    QUOTE_LATENCY_ALLOWANCE_SEC,
     TEHRAN_TZ,
     normalize_symbol,
 )
@@ -93,6 +94,39 @@ class AnalysisResult:
 JUMP_THRESHOLD = 0.12
 
 
+def stale_label_fa(live_reason: str) -> str:
+    """Short Persian label for a row whose price is not from today, based on why the live quote was not used.
+
+    The three cases differ for the user: no trade yet today (the source has yesterday's record),
+    the source did not answer or answered badly, and the live price looked wrong.
+    """
+    if live_reason.startswith("quote_date="):
+        return "امروز هنوز معامله‌ای ثبت نشده"
+    if live_reason in ("no_quote", "invalid_quote", "invalid_price", "invalid_date", "no_history_close"):
+        return "داده‌ی زنده در دسترس نیست"
+    if live_reason == "price_gap":
+        return "قیمت زنده پذیرفته نشد"
+    if live_reason == "quote_time_in_future":
+        return "ساعت سیستم با ساعت بازار هماهنگ نیست"
+    return "قدیمی"
+
+
+def _quote_is_in_future(candidate, analysis_datetime: datetime) -> bool:
+    """True if the trade is later than the analysis clock, allowing the same latency as the fetcher.
+
+    The fetcher accepts a trade up to QUOTE_LATENCY_ALLOWANCE_SEC after its own clock reading.
+    Comparing with the analysis clock without the same allowance rejected almost every fresh trade
+    when the two clocks differ by a few seconds, which showed a stale price during the session.
+    """
+    try:
+        clock = datetime.strptime(candidate.trade_time, "%H:%M:%S").time()
+    except (TypeError, ValueError):
+        return True
+    trade_moment = datetime.combine(candidate.trade_date, clock)
+    now_local = analysis_datetime.replace(tzinfo=None)
+    return trade_moment > now_local + timedelta(seconds=QUOTE_LATENCY_ALLOWANCE_SEC)
+
+
 def _quote_rejection_reason(candidate, analysis_datetime: datetime) -> str:
     """علت پذیرفته‌نشدن یک قیمت زنده را به صورت کوتاه برمی‌گرداند (برای لاگ و راهنمای ردیف)."""
     try:
@@ -106,7 +140,7 @@ def _quote_rejection_reason(candidate, analysis_datetime: datetime) -> str:
         return "invalid_date"
     if trade_date != analysis_datetime.date():
         return f"quote_date={trade_date.strftime('%Y%m%d')}"
-    if str(candidate.trade_time) > analysis_datetime.strftime("%H:%M:%S"):
+    if _quote_is_in_future(candidate, analysis_datetime):
         return "quote_time_in_future"
     return "invalid_quote"
 
@@ -243,7 +277,7 @@ def analyze_symbol_core(
                         and not isinstance(candidate.trade_date, datetime)
                         and candidate.trade_date == analysis_datetime.date()
                         and candidate_time == candidate.trade_time
-                        and candidate_time <= analysis_datetime.strftime("%H:%M:%S")
+                        and not _quote_is_in_future(candidate, analysis_datetime)
                     ):
                         live_quote = candidate
                     else:
@@ -326,7 +360,7 @@ def analyze_symbol_core(
     # اگر قیمت امروز پذیرفته نشده و آخرین داده مال امروز نیست، ردیف باید قدیمی بودن را نشان دهد
     live_note_fa = None
     if not live_is_newer_or_equal and latest_date != analysis_datetime.strftime("%Y%m%d"):
-        market_update_fa = f"{market_update_fa} (قدیمی)"
+        market_update_fa = f"{market_update_fa} ({stale_label_fa(live_reason)})"
         live_note_fa = (
             "داده‌ی زنده‌ی امروز برای این نماد پذیرفته نشد، پس آخرین معامله‌ی ثبت‌شده نمایش داده می‌شود. "
             f"علت فنی: {live_reason}"
