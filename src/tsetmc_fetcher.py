@@ -73,6 +73,9 @@ class TSETMCFetcher:
         self._live_quote_request_locks = {}
         self._request_lock = threading.Lock()
         self._last_request_time = 0.0
+        # Each analysis click creates one fetcher; the same URL is needed twice in one run
+        # (daily history and raw value fields), so keep successful JSON for the run.
+        self._json_memo = {}
 
     def _wait_for_rate_limit(self) -> None:
         with self._request_lock:
@@ -82,6 +85,8 @@ class TSETMCFetcher:
             self._last_request_time = time.monotonic()
 
     def _get_json(self, url: str, endpoint: str) -> dict:
+        if url in self._json_memo:
+            return self._json_memo[url]
         last_error = None
         for attempt in range(MAX_RETRIES):
             self._wait_for_rate_limit()
@@ -93,6 +98,7 @@ class TSETMCFetcher:
                     raise TSETMCAPIError(
                         f"{endpoint} returned {type(data).__name__}; expected a JSON object"
                     )
+                self._json_memo[url] = data
                 return data
             except TSETMCAPIError:
                 LOGGER.warning("Unexpected TSETMC response schema for %s", endpoint)
@@ -323,6 +329,47 @@ class TSETMCFetcher:
         )
         return self._clean_history(df_cleaned)
 
+    def _fetch_raw_value_fields(self, ins_code: str) -> pd.DataFrame:
+        """
+        Traded value, trade count and last trade time per date, from the unadjusted closing-price list.
+        The adjusted endpoint does not carry these fields, so they are merged in by date.
+        Returns an empty frame when the raw list is unavailable; callers then keep the fields empty.
+        """
+        url = (
+            "https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/"
+            f"{quote(ins_code, safe='')}/0"
+        )
+        try:
+            data = self._get_json(url, "daily closing prices")
+        except TSETMCAPIError as error:
+            LOGGER.warning("Traded value and count unavailable for %s: %s", ins_code, error)
+            return pd.DataFrame()
+        rows = data.get("closingPriceDaily")
+        if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+            LOGGER.warning("Unexpected raw closing-price list for %s", ins_code)
+            return pd.DataFrame()
+        raw = pd.DataFrame(rows)
+        if not {"dEven", "qTotCap", "zTotTran"}.issubset(raw.columns):
+            LOGGER.warning("Raw closing-price list for %s lacks value or count fields", ins_code)
+            return pd.DataFrame()
+
+        def _time_text(value) -> str:
+            if pd.isna(value) or (isinstance(value, str) and not value.strip()):
+                return ""
+            return _format_heven(value) or ""
+
+        fields = pd.DataFrame(
+            {
+                "date": raw["dEven"].astype(str),
+                "value": pd.to_numeric(raw["qTotCap"], errors="coerce"),
+                "count": pd.to_numeric(raw["zTotTran"], errors="coerce"),
+                "last_update_time": (
+                    raw["hEven"].apply(_time_text) if "hEven" in raw.columns else ""
+                ),
+            }
+        )
+        return fields.drop_duplicates("date", keep="last")
+
     def fetch_adjusted_history(self, ins_code: str) -> pd.DataFrame:
         if not isinstance(ins_code, str) or not ins_code:
             return pd.DataFrame()
@@ -377,10 +424,37 @@ class TSETMCFetcher:
             "close_price",
         ]:
             adjusted[column] = pd.to_numeric(adjusted[column], errors="coerce")
-        adjusted["last_update_time"] = ""
-        adjusted["value"] = np.nan
-        adjusted["count"] = np.nan
+        adjusted["date"] = adjusted["date"].astype(str)
+        raw_fields = self._fetch_raw_value_fields(ins_code)
+        if raw_fields.empty:
+            adjusted["last_update_time"] = ""
+            adjusted["value"] = np.nan
+            adjusted["count"] = np.nan
+        else:
+            adjusted = adjusted.merge(raw_fields, on="date", how="left")
+            adjusted["last_update_time"] = adjusted["last_update_time"].fillna("")
         return self._clean_history(adjusted)
+
+    def _get_live_response(self, url: str):
+        """GET the live record with spacing and retries; None if every attempt failed.
+
+        Failures are logged with the reason (status code or error), so an empty result
+        is never silent. Retries help with dropped connections and throttling.
+        """
+        last_reason = "no attempt"
+        for attempt in range(MAX_RETRIES):
+            self._wait_for_rate_limit()
+            try:
+                response = requests.get(url, headers=self.headers, timeout=5)
+                if response.status_code == 200:
+                    return response
+                last_reason = f"HTTP {response.status_code}"
+            except requests.RequestException as error:
+                last_reason = f"{type(error).__name__}: {error}"
+            if attempt + 1 < MAX_RETRIES:
+                time.sleep(0.5 * (2**attempt))
+        LOGGER.warning("Live quote request failed after %d attempts (%s)", MAX_RETRIES, last_reason)
+        return None
 
     def get_live_quote(self, ins_code: str) -> LiveQuote | None:
         if not isinstance(ins_code, str) or not ins_code:
@@ -408,8 +482,8 @@ class TSETMCFetcher:
                 f"GetClosingPriceInfo/{ins_code}"
             )
             try:
-                response = requests.get(url, headers=self.headers, timeout=5)
-                if response.status_code == 200:
+                response = self._get_live_response(url)
+                if response is not None:
                     data = response.json()
                     record = (
                         data.get("closingPriceInfo")
@@ -483,6 +557,18 @@ class TSETMCFetcher:
                                 price=price,
                                 trade_date=trade_date,
                                 trade_time=parsed_time.strftime("%H:%M:%S"),
+                            )
+                        elif (
+                            trade_datetime is not None
+                            and trade_datetime
+                            > analysis_datetime + timedelta(seconds=QUOTE_LATENCY_ALLOWANCE_SEC)
+                        ):
+                            # Usually the computer clock is behind Tehran time; say so in the log
+                            LOGGER.warning(
+                                "Live quote ignored: trade time %s is ahead of the system clock "
+                                "(%s); check the Windows date and time settings",
+                                trade_datetime.strftime("%Y-%m-%d %H:%M:%S"),
+                                analysis_datetime.strftime("%Y-%m-%d %H:%M:%S"),
                             )
             except (requests.RequestException, ValueError, TypeError, OverflowError) as error:
                 LOGGER.warning("Live quote fetch or parse failed: %s", error)
