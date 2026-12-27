@@ -92,6 +92,8 @@ class AnalysisResult:
 
 
 JUMP_THRESHOLD = 0.12
+# Below this price one tick is a large percentage move, so returns are noisy
+LOW_PRICE_WARNING_RIALS = 100.0
 
 
 def stale_label_fa(live_reason: str) -> str:
@@ -100,12 +102,14 @@ def stale_label_fa(live_reason: str) -> str:
     The three cases differ for the user: no trade yet today (the source has yesterday's record),
     the source did not answer or answered badly, and the live price looked wrong.
     """
-    if live_reason.startswith("quote_date="):
+    if live_reason.startswith("quote_date=") or live_reason == "no_trade_yet":
         return "امروز هنوز معامله‌ای ثبت نشده"
     if live_reason in ("no_quote", "invalid_quote", "invalid_price", "invalid_date", "no_history_close"):
         return "داده‌ی زنده در دسترس نیست"
     if live_reason == "price_gap":
         return "قیمت زنده پذیرفته نشد"
+    if live_reason == "after_session":
+        return "ساعت معامله‌ی این نماد تمام شده"
     if live_reason == "quote_time_in_future":
         return "ساعت سیستم با ساعت بازار هماهنگ نیست"
     return "قدیمی"
@@ -192,11 +196,25 @@ def _data_warnings(
     return warnings_en, warnings_fa
 
 
+def _low_price_warnings(df: pd.DataFrame) -> tuple:
+    """Warn when the analysed window has closes below LOW_PRICE_WARNING_RIALS."""
+    if "close_price" not in df.columns:
+        return [], []
+    closes = pd.to_numeric(df["close_price"], errors="coerce").dropna()
+    if closes.empty or closes.min() >= LOW_PRICE_WARNING_RIALS:
+        return [], []
+    return (
+        ["Prices below 100 rials in the analysed window; one tick moves the returns a lot."],
+        ["قیمت این نماد در بخشی از تاریخچه‌ی تحلیل زیر ۱۰۰ ریال است؛ هر تیک قیمت، بازده و شاخص‌ها را زیاد تغییر می‌دهد."],
+    )
+
+
 def analyze_symbol_core(
     symbol: str, fetcher: TSETMCFetcher, engine: SignalEngine
 ) -> AnalysisResult:
     try:
         df = pd.DataFrame()
+        history_source_fa = "خام"
         fetch_adjusted_history = getattr(fetcher, "fetch_adjusted_history", None)
         if callable(fetch_adjusted_history):
             try:
@@ -207,6 +225,7 @@ def analyze_symbol_core(
                     and not adjusted_history.empty
                 ):
                     df = adjusted_history
+                    history_source_fa = "تعدیل‌شده"
                     try:
                         raw_history = fetcher.fetch_daily_history(symbol)
                     except TSETMCAPIError as error:
@@ -264,6 +283,11 @@ def analyze_symbol_core(
         try:
             ins_code = fetcher.get_symbol_id(symbol)
             candidate = get_live_quote(ins_code)
+            if candidate is None:
+                drop_reason = getattr(fetcher, "live_drop_reason", None)
+                reason = drop_reason(ins_code) if callable(drop_reason) else None
+                if isinstance(reason, str):
+                    live_reason = reason
             if isinstance(candidate, LiveQuote):
                 try:
                     candidate_price = float(candidate.price)
@@ -352,11 +376,16 @@ def analyze_symbol_core(
     df_analyzed = TechnicalIndicators.apply_all(
         _start_after_last_jump(df, jump_mask)
     )
+    low_en, low_fa = _low_price_warnings(df_analyzed)
+    warnings_en = list(warnings_en) + low_en
+    warnings_fa = list(warnings_fa) + low_fa
     if live_is_newer_or_equal:
         df_analyzed.attrs["market_update_date"] = latest_date
 
     market_update_en = format_market_timestamp(latest_date, latest_time, "en")
     market_update_fa = format_market_timestamp(latest_date, latest_time, "fa")
+    price_source_fa = "زنده" if live_is_newer_or_equal else history_source_fa
+    market_update_fa = f"{market_update_fa} · منبع: {price_source_fa}"
     # اگر قیمت امروز پذیرفته نشده و آخرین داده مال امروز نیست، ردیف باید قدیمی بودن را نشان دهد
     live_note_fa = None
     if not live_is_newer_or_equal and latest_date != analysis_datetime.strftime("%Y%m%d"):

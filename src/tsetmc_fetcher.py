@@ -19,6 +19,8 @@ TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 
 MARKET_START_TIME_RAW = "090000"
 MARKET_END_TIME_RAW = "123000"
+# Commodity funds (flow 7) trade until 18:00 since 25 Mordad 1405 (Bourse Kala notice)
+COMMODITY_FUND_END_TIME_RAW = "180000"
 QUOTE_LATENCY_ALLOWANCE_SEC = 60
 
 
@@ -76,6 +78,8 @@ class TSETMCFetcher:
         # Each analysis click creates one fetcher; the same URL is needed twice in one run
         # (daily history and raw value fields), so keep successful JSON for the run.
         self._json_memo = {}
+        self._session_end_raw = {}
+        self._live_drop_reason = {}
 
     def _wait_for_rate_limit(self) -> None:
         with self._request_lock:
@@ -182,8 +186,8 @@ class TSETMCFetcher:
         if not accepted_matches:
             raise SymbolNotFoundError(f"No exact ticker match for '{symbol}'")
 
-        selected_row = next(
-            row
+        selected_flow, selected_row = next(
+            (flow, row)
             for preferred_flow in (1, 2, 7)
             for row, flow in accepted_matches
             if flow == preferred_flow
@@ -192,6 +196,9 @@ class TSETMCFetcher:
         if not inscode:
             LOGGER.warning("TSETMC symbol search result is missing insCode")
             raise TSETMCAPIError("Instrument search result is missing insCode")
+        self._session_end_raw[str(inscode)] = (
+            COMMODITY_FUND_END_TIME_RAW if selected_flow == 7 else MARKET_END_TIME_RAW
+        )
         self._symbol_cache[symbol] = inscode
         return inscode
 
@@ -456,6 +463,10 @@ class TSETMCFetcher:
         LOGGER.warning("Live quote request failed after %d attempts (%s)", MAX_RETRIES, last_reason)
         return None
 
+    def live_drop_reason(self, ins_code: str) -> str | None:
+        """Why the last live quote of this instrument was not used, if the fetcher knows."""
+        return self._live_drop_reason.get(ins_code)
+
     def get_live_quote(self, ins_code: str) -> LiveQuote | None:
         if not isinstance(ins_code, str) or not ins_code:
             return None
@@ -481,6 +492,10 @@ class TSETMCFetcher:
                 "https://cdn.tsetmc.com/api/ClosingPrice/"
                 f"GetClosingPriceInfo/{ins_code}"
             )
+            session_end = datetime.strptime(
+                self._session_end_raw.get(ins_code, MARKET_END_TIME_RAW), "%H%M%S"
+            ).time()
+            self._live_drop_reason.pop(ins_code, None)
             try:
                 response = self._get_live_response(url)
                 if response is not None:
@@ -549,7 +564,7 @@ class TSETMCFetcher:
                             and parsed_time is not None
                             and datetime.strptime(MARKET_START_TIME_RAW, "%H%M%S").time()
                             <= parsed_time.time()
-                            <= datetime.strptime(MARKET_END_TIME_RAW, "%H%M%S").time()
+                            <= session_end
                             and trade_datetime
                             <= analysis_datetime + timedelta(seconds=QUOTE_LATENCY_ALLOWANCE_SEC)
                         ):
@@ -558,6 +573,25 @@ class TSETMCFetcher:
                                 trade_date=trade_date,
                                 trade_time=parsed_time.strftime("%H:%M:%S"),
                             )
+                        elif trade_date is not None and trade_date < analysis_datetime.date():
+                            # A record from an earlier day means no trade today, even when its
+                            # update time is after the session (post-close updates, holidays)
+                            self._live_drop_reason[ins_code] = f"quote_date={trade_date:%Y%m%d}"
+                        elif (
+                            parsed_time is not None
+                            and trade_date == analysis_datetime.date()
+                            and parsed_time.time()
+                            < datetime.strptime(MARKET_START_TIME_RAW, "%H%M%S").time()
+                        ):
+                            # Before the open (and on holidays) the server sends a record with
+                            # today's date, an early-morning time and the last close
+                            self._live_drop_reason[ins_code] = "no_trade_yet"
+                        elif (
+                            parsed_time is not None
+                            and trade_date is not None
+                            and parsed_time.time() > session_end
+                        ):
+                            self._live_drop_reason[ins_code] = "after_session"
                         elif (
                             trade_datetime is not None
                             and trade_datetime
